@@ -57,6 +57,27 @@ static app_sentry_gimbal_chassis_feedback_t s_chassis_feedback = {.timeout_ms = 
 static lib_pid_t s_pid_yaw_large;
 static lib_pid_t s_pid_yaw_small;
 static lib_pid_t s_pid_pitch;
+/* 仅供 VOFA 读取。1 kHz 的事件取按位或，避免 200 Hz 抽样漏掉短暂复位。 */
+enum {
+    PITCH_DIAG_RESET = 1U,
+    PITCH_DIAG_SOFT_LIMIT = 2U,
+    PITCH_DIAG_RX_TIMEOUT = 4U,
+    PITCH_DIAG_I_LIMIT = 8U,
+    PITCH_DIAG_TARGET_CLAMP = 16U,
+    PITCH_DIAG_SKIPPED = 32U,
+    PITCH_DIAG_TX_FAILED = 64U
+};
+static struct {
+    float integral;
+    uint32_t events;
+    uint32_t max_age_ms;
+} s_pitch_vofa;
+
+static void pitch_pid_reset(void)
+{
+    s_pitch_vofa.events |= PITCH_DIAG_RESET;
+    lib_pid_reset(&s_pid_pitch);
+}
 static lib_pid_t s_pid_disc;
 static lib_pid_t s_pid_fric_l;
 static lib_pid_t s_pid_fric_r;
@@ -194,6 +215,7 @@ void app_gimbal_ahrs_update(float dt)
 
 void app_sentry_gimbal_ctrl_1khz(void)
 {
+    s_pitch_vofa.integral = 0.0f;
     app_gimbal_dbus_input_t input = {
         /* 未连接 DBUS 时默认使用 CAN，姿态命令空闲时允许自动巡扫。 */
         .source = APP_GIMBAL_INPUT_CAN,
@@ -205,6 +227,8 @@ void app_sentry_gimbal_ctrl_1khz(void)
     __disable_irq();
     memcpy(s_motor_state.feedback, s_motor_state.rx, sizeof(s_motor_state.feedback));
     now = bsp_tim_get_tick_ms();
+    const uint32_t pitch_age = (s_motor_state.rx_valid_mask & (1U << MOTOR_PITCH))
+        ? now - s_motor_state.rx_tick_ms[MOTOR_PITCH] : 255U;
     for (uint8_t i = 0U; i < GIMBAL_AXIS_COUNT; ++i) {
         if ((s_motor_state.rx_valid_mask & (1U << i)) == 0U
             || (uint32_t)(now - s_motor_state.rx_tick_ms[i])
@@ -215,6 +239,12 @@ void app_sentry_gimbal_ctrl_1khz(void)
     }
     __set_PRIMASK(irq_state);
 
+    if (pitch_age > s_pitch_vofa.max_age_ms) {
+        s_pitch_vofa.max_age_ms = pitch_age > 255U ? 255U : pitch_age;
+    }
+    if (pitch_age >= SENTRY_GIMBAL_FEEDBACK_TIMEOUT_MS) {
+        s_pitch_vofa.events |= PITCH_DIAG_RX_TIMEOUT;
+    }
     (void)app_gimbal_comm_dbus_rx(&input);
     /* 首帧尚未到达的全零结构体也是有限数，不能据此使能闭环。 */
     if (!feedback_is_ready || !s_sampling.instance
@@ -257,6 +287,7 @@ void app_sentry_gimbal_ctrl_1khz(void)
         return;
     }
     if (!s_startup.is_ready) {
+        s_pitch_vofa.events |= PITCH_DIAG_SKIPPED;
         if (!s_startup.is_settling) {
             s_startup.is_settling = 1U;
             s_startup.ready_tick_ms = now;
@@ -271,7 +302,7 @@ void app_sentry_gimbal_ctrl_1khz(void)
         s_command_state.pitch_tar_angle = s_pose.euler.pitch;
         lib_pid_reset(&s_pid_yaw_large);
         lib_pid_reset(&s_pid_yaw_small);
-        lib_pid_reset(&s_pid_pitch);
+        pitch_pid_reset();
         s_startup.is_ready = 1U;
         /* 与急停恢复相同：先对齐真实姿态，下个周期再接收命令并输出。 */
         gimbal_can2_tx();
@@ -382,8 +413,8 @@ static void pid_init_all(void)
                  0.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 1000.0f);
     lib_pid_init(&s_pid_yaw_small, 32000.0f, 2100.0f, 2100.0f, 0.0f, 0.0f,
                  0.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 1000.0f);
-    lib_pid_init(&s_pid_pitch, 35000.0f, 1000.0f, 800.0f, 5000.0f, 0.0f,
-                 5000.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 1000.0f);
+    lib_pid_init(&s_pid_pitch, 35000.0f, 6000.0f, 800.0f, 5000.0f, 0.0f,
+                 5000.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 3000.0f);
     /* 拨弹轮前馈增益为 1，电流指令限幅为 ±3000。 */
     lib_pid_init(&s_pid_disc, 85.0f, 150.0f, 0.0f, 1.0f, 0.0f,
                  3000.0f, 0.0f, DRV_MOTOR_M2006_CURRENT_MIN, DRV_MOTOR_M2006_CURRENT_MAX, 7000.0f);
@@ -414,6 +445,7 @@ static void launcher_reset(void)
 
 static void gimbal_reset(void)
 {
+    s_pitch_vofa.events |= PITCH_DIAG_SKIPPED;
     memset(s_motor_state.current, 0, sizeof(s_motor_state.current));
     s_command_state.data.fire = APP_SENTRY_FIRE_OFF;
     s_command_state.data.yaw_tar_speed = 0.0f;
@@ -435,7 +467,7 @@ static void gimbal_reset(void)
     s_command_state.scan.is_active = 0U;
     lib_pid_reset(&s_pid_yaw_large);
     lib_pid_reset(&s_pid_yaw_small);
-    lib_pid_reset(&s_pid_pitch);
+    pitch_pid_reset();
     lib_lpf_init(&s_sampling.yaw_rate_lpf, 25.0f);
     lib_lpf_init(&s_motor_state.pitch_speed_lpf, 25.0f);
     launcher_reset();
@@ -465,7 +497,7 @@ static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input)
         s_command_state.pitch_tar_angle = s_pose.euler.pitch;
         lib_pid_reset(&s_pid_yaw_large);
         lib_pid_reset(&s_pid_yaw_small);
-        lib_pid_reset(&s_pid_pitch);
+        pitch_pid_reset();
         launcher_reset();
     }
     s_chassis_state.input_source = input->source;
@@ -490,7 +522,7 @@ static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input)
                 s_command_state.pitch_tar_angle = s_pose.euler.pitch;
                 lib_pid_reset(&s_pid_yaw_large);
                 lib_pid_reset(&s_pid_yaw_small);
-                lib_pid_reset(&s_pid_pitch);
+                pitch_pid_reset();
             }
             s_command_state.can.pose_tick_ms = bsp_tim_get_tick_ms();
             s_command_state.can.pose_is_valid = 1U;
@@ -536,7 +568,7 @@ static void gimbal_scan_update(void)
         s_command_state.scan.is_active = 1U;
         lib_pid_reset(&s_pid_yaw_large);
         lib_pid_reset(&s_pid_yaw_small);
-        lib_pid_reset(&s_pid_pitch);
+        pitch_pid_reset();
         return; /* 切入时只对齐目标，下个控制周期再推进。 */
     }
 
@@ -806,9 +838,19 @@ static void pitch_control(void)
         platform_pitch - SENTRY_GIMBAL_PITCH_JOINT_MIN);
 
     /* 位置环输出反向映射到电机电流；重力前馈保持原电机补偿方向。 */
+    const float gravity_cos = cosf(pitch_cur_angle);
     pitch_current = -lib_pid_pos_calc(
         &s_pid_pitch, pitch_tar_angle, pitch_cur_angle,
-        -cosf(pitch_cur_angle), 0.0f, s_motor_state.pitch_cur_speed, 0.001f);
+        -gravity_cos, 0.0f, s_motor_state.pitch_cur_speed, 0.001f);
+
+    /* 在软限位可能清空积分前读取，符号与电机电流一致。 */
+    s_pitch_vofa.integral = -s_pid_pitch.ki * s_pid_pitch.integral;
+    if (fabsf(s_pitch_vofa.integral) >= fabsf(s_pid_pitch.max_iout) - 0.001f) {
+        s_pitch_vofa.events |= PITCH_DIAG_I_LIMIT;
+    }
+    if (pitch_tar_angle != s_command_state.pitch_tar_angle) {
+        s_pitch_vofa.events |= PITCH_DIAG_TARGET_CLAMP;
+    }
 
     pitch_current = lib_clamp(
         pitch_current + s_pitch_ff.current,
@@ -821,12 +863,14 @@ static void pitch_control(void)
             SENTRY_GIMBAL_PITCH_JOINT_MAX - SENTRY_GIMBAL_PITCH_SOFT_ZONE,
             SENTRY_GIMBAL_PITCH_JOINT_MAX, 1.0f, 0.0f);
         s_pid_pitch.integral = 0.0f;
+        s_pitch_vofa.events |= PITCH_DIAG_SOFT_LIMIT;
     } else if (pitch_current < 0.0f
                && pitch_joint_angle < SENTRY_GIMBAL_PITCH_JOINT_MIN + SENTRY_GIMBAL_PITCH_SOFT_ZONE) {
         pitch_current *= lib_remap_clamp(pitch_joint_angle,
             SENTRY_GIMBAL_PITCH_JOINT_MIN,
             SENTRY_GIMBAL_PITCH_JOINT_MIN + SENTRY_GIMBAL_PITCH_SOFT_ZONE, 0.0f, 1.0f);
         s_pid_pitch.integral = 0.0f;
+        s_pitch_vofa.events |= PITCH_DIAG_SOFT_LIMIT;
     }
 
     s_pid_pitch.out = pitch_current;
@@ -1069,24 +1113,24 @@ static void gimbal_can1_tx(void)
 
 static void gimbal_vofa_send(void)
 {
-    /* 200 Hz，转速单位 rad/s。复位、急停、关闭或无效模式时目标为零。 */
-    const uint8_t running = s_startup.is_ready && !s_chassis_state.emergency_stop
-        && (s_command_state.data.fire == APP_SENTRY_FIRE_ON
-            || s_command_state.data.fire == APP_SENTRY_FIRE_FIR
-            || s_command_state.data.fire == APP_SENTRY_FIRE_REVERSE);
-    const float left = lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_FRIC_L].speed);
-    const float right = lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_FRIC_R].speed);
+    /* VOFA+ JustFloat，200 Hz。角度用度，角速度用度/秒。 */
+    const float pitch = s_pose.euler.pitch;
     float data[DRV_VOFA_CHANNEL_COUNT] = {0};
-    data[0] = running ? SENTRY_FRICTION_TAR_SPEED : 0.0f;
-    data[1] = left;
-    data[2] = running ? -SENTRY_FRICTION_TAR_SPEED : 0.0f;
-    data[3] = right;
-    /* 直接读取本周期 CAN 命令，停止时也保留实际制动电流指令。 */
-    data[4] = (float)s_motor_state.current[MOTOR_FRIC_L];
-    data[5] = (float)s_motor_state.current[MOTOR_FRIC_R];
-    /* 左补偿与最终电流同向，右补偿与目标速度同向，因此右轮取负。 */
-    data[6] = s_friction_impact[0].boost;
-    data[7] = -s_friction_impact[1].boost;
-    data[8] = fabsf(left) - fabsf(right);
-    (void)drv_vofa_port_send(data);
+
+    data[0] = lib_rad_to_deg(s_command_state.pitch_tar_angle); // 关节限幅前的目标
+    data[1] = lib_rad_to_deg(pitch);                           // 对地反馈
+    data[2] = lib_rad_to_deg(s_pid_pitch.err);                 // PID 实际使用的目标减反馈
+    data[3] = s_pitch_vofa.integral;                           // 积分电流分量
+    data[4] = (float)s_motor_state.feedback[MOTOR_PITCH].angle; // 编码器原始计数
+    /* 低 8 位为最大反馈年龄(ms)，高位为事件掩码。整数可由 float 精确表示。 */
+    data[5] = (float)(s_pitch_vofa.events * 256U + s_pitch_vofa.max_age_ms);
+    data[6] = (float)s_motor_state.current[MOTOR_PITCH];        // 最终电流指令
+    data[7] = (float)s_motor_state.feedback[MOTOR_PITCH].current;
+    data[8] = lib_rad_to_deg(s_motor_state.pitch_cur_speed);   // 滤波后的关节速度
+    if (drv_vofa_port_send(data) == DRV_VOFA_OK) {
+        s_pitch_vofa.events = 0U;
+        s_pitch_vofa.max_age_ms = 0U;
+    } else {
+        s_pitch_vofa.events |= PITCH_DIAG_TX_FAILED;
+    }
 }
